@@ -995,6 +995,15 @@ focusmon(const Arg *arg)
 	unfocus(selmon->sel, 0);
 	selmon = m;
 	focus(NULL);
+	/* warp pointer to the focused client, or the monitor centre if empty */
+	if (selmon->sel)
+		XWarpPointer(dpy, None, root, 0, 0, 0, 0,
+			selmon->sel->x + selmon->sel->w / 2,
+			selmon->sel->y + selmon->sel->h / 2);
+	else
+		XWarpPointer(dpy, None, root, 0, 0, 0, 0,
+			selmon->wx + selmon->ww / 2,
+			selmon->wy + selmon->wh / 2);
 }
 
 void
