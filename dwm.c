@@ -37,6 +37,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xproto.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/Xfixes.h>
 #ifdef XINERAMA
 #include <X11/extensions/Xinerama.h>
 #endif /* XINERAMA */
@@ -185,6 +186,7 @@ static void clientmessage(XEvent *e);
 static void configure(Client *c);
 static void configurenotify(XEvent *e);
 static void configurerequest(XEvent *e);
+static void confinepointer(void);
 static Monitor *createmon(void);
 static void cyclelayout(const Arg *arg);
 static void destroynotify(XEvent *e);
@@ -253,6 +255,7 @@ static void togglefloating(const Arg *arg);
 static void togglesticky(const Arg *arg);
 static void toggletag(const Arg *arg);
 static void toggleview(const Arg *arg);
+static void unconfinepointer(void);
 static void unfocus(Client *c, int setfocus);
 static void unmanage(Client *c, int destroyed);
 static void unmapnotify(XEvent *e);
@@ -319,6 +322,9 @@ static Display *dpy;
 static Drw *drw;
 static Monitor *mons, *selmon;
 static Window root, wmcheckwin;
+static int xfixes = 0;          /* server supports XFixes pointer barriers */
+static PointerBarrier barriers[4];
+static int nbarriers = 0;
 
 static int useargb = 0;
 static Visual *visual;
@@ -548,6 +554,7 @@ cleanup(void)
 		while (m->stack)
 			unmanage(m->stack, 0);
 	XUngrabKey(dpy, AnyKey, AnyModifier, root);
+	unconfinepointer();
 	while (mons)
 		cleanupmon(mons);
 	if (showsystray) {
@@ -746,6 +753,30 @@ configurerequest(XEvent *e)
 		XConfigureWindow(dpy, ev->window, ev->value_mask, &wc);
 	}
 	XSync(dpy, False);
+}
+
+/* fence the pointer into selmon with XFixes barriers, so the mouse cannot
+ * wander onto another monitor; focusmon/tagmon still get there because
+ * XWarpPointer ignores barriers */
+void
+confinepointer(void)
+{
+	static int x, y, w, h;
+
+	if (nbarriers && mons->next && selmon->mx == x && selmon->my == y
+	&& selmon->mw == w && selmon->mh == h)
+		return;
+	unconfinepointer();
+	if (!xfixes || !mons->next)
+		return;
+	x = selmon->mx;
+	y = selmon->my;
+	w = selmon->mw;
+	h = selmon->mh;
+	barriers[nbarriers++] = XFixesCreatePointerBarrier(dpy, root, x, y, x + w, y, 0, 0, NULL);
+	barriers[nbarriers++] = XFixesCreatePointerBarrier(dpy, root, x, y + h, x + w, y + h, 0, 0, NULL);
+	barriers[nbarriers++] = XFixesCreatePointerBarrier(dpy, root, x, y, x, y + h, 0, 0, NULL);
+	barriers[nbarriers++] = XFixesCreatePointerBarrier(dpy, root, x + w, y, x + w, y + h, 0, 0, NULL);
 }
 
 Monitor *
@@ -1639,9 +1670,12 @@ run(void)
 	XEvent ev;
 	/* main event loop */
 	XSync(dpy, False);
-	while (running && !XNextEvent(dpy, &ev))
+	confinepointer();
+	while (running && !XNextEvent(dpy, &ev)) {
 		if (handler[ev.type])
 			handler[ev.type](&ev); /* call handler */
+		confinepointer(); /* follow selmon and monitor layout changes */
+	}
 }
 
 void
@@ -2004,6 +2038,12 @@ setup(void)
 	XSelectInput(dpy, root, wa.event_mask);
 	grabkeys();
 	focus(NULL);
+	/* pointer barriers need XFixes 5.0 */
+	{
+		int evbase, errbase, major = 5, minor = 0;
+		xfixes = XFixesQueryExtension(dpy, &evbase, &errbase)
+			&& XFixesQueryVersion(dpy, &major, &minor) && major >= 5;
+	}
 }
 
 void
@@ -2221,6 +2261,13 @@ toggleview(const Arg *arg)
 		focus(NULL);
 		arrange(selmon);
 	}
+}
+
+void
+unconfinepointer(void)
+{
+	while (nbarriers > 0)
+		XFixesDestroyPointerBarrier(dpy, barriers[--nbarriers]);
 }
 
 void
