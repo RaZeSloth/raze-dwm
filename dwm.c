@@ -1650,6 +1650,7 @@ runautostart(void)
 	char *xdgdatahome;
 	char *home;
 	struct stat sb;
+	struct sigaction sa, oldsa;
 
 	if ((home = getenv("HOME")) == NULL)
 		/* this is almost impossible */
@@ -1696,6 +1697,14 @@ runautostart(void)
 		}
 	}
 
+	/* setup() ignores SIGCHLD, and that disposition survives exec: reset it
+	 * so the autostart scripts and everything they start can wait() on
+	 * their own children */
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	sa.sa_handler = SIG_DFL;
+	sigaction(SIGCHLD, &sa, &oldsa);
+
 	/* try the blocking script first */
 	path = ecalloc(1, strlen(pathpfx) + strlen(autostartblocksh) + 2);
 	if (sprintf(path, "%s/%s", pathpfx, autostartblocksh) <= 0) {
@@ -1714,6 +1723,8 @@ runautostart(void)
 
 	if (access(path, X_OK) == 0)
 		system(strcat(path, " &"));
+
+	sigaction(SIGCHLD, &oldsa, NULL);
 
 	free(pathpfx);
 	free(path);
