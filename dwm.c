@@ -270,6 +270,7 @@ static void updatetitle(Client *c);
 static void updatewindowtype(Client *c);
 static void updatewmhints(Client *c);
 static void view(const Arg *arg);
+static void warptosel(void);
 static Client *wintoclient(Window w);
 static Monitor *wintomon(Window w);
 static Client *wintosystrayicon(Window w);
@@ -995,15 +996,7 @@ focusmon(const Arg *arg)
 	unfocus(selmon->sel, 0);
 	selmon = m;
 	focus(NULL);
-	/* warp pointer to the focused client, or the monitor centre if empty */
-	if (selmon->sel)
-		XWarpPointer(dpy, None, root, 0, 0, 0, 0,
-			selmon->sel->x + selmon->sel->w / 2,
-			selmon->sel->y + selmon->sel->h / 2);
-	else
-		XWarpPointer(dpy, None, root, 0, 0, 0, 0,
-			selmon->wx + selmon->ww / 2,
-			selmon->wy + selmon->wh / 2);
+	warptosel();
 }
 
 void
@@ -2092,9 +2085,19 @@ tag(const Arg *arg)
 void
 tagmon(const Arg *arg)
 {
-	if (!selmon->sel || !mons->next)
+	Client *c;
+	Monitor *m;
+
+	if (!(c = selmon->sel) || !mons->next)
 		return;
-	sendmon(selmon->sel, dirtomon(arg->i));
+	m = dirtomon(arg->i);
+	sendmon(c, m);
+	/* follow the window to its new monitor and bring the pointer along */
+	unfocus(selmon->sel, 0);
+	selmon = m;
+	focus(c);
+	restack(selmon);
+	warptosel();
 }
 
 void
@@ -2679,6 +2682,23 @@ view(const Arg *arg)
 	for (c = selmon->stack; c && (!ISVISIBLE(c) || c->issticky); c = c->snext);
 	focus(c);
 	arrange(selmon);
+}
+
+void
+warptosel(void)
+{
+	Client *c = selmon->sel;
+	int x = selmon->wx + selmon->ww / 2;
+	int y = selmon->wy + selmon->wh / 2;
+
+	/* pointer to the centre of the focused client, or of the monitor if it
+	 * is empty or the client lies outside it (sendmon does not move
+	 * floating windows) */
+	if (c && INTERSECT(c->x + c->w / 2, c->y + c->h / 2, 1, 1, selmon) > 0) {
+		x = c->x + c->w / 2;
+		y = c->y + c->h / 2;
+	}
+	XWarpPointer(dpy, None, root, 0, 0, 0, 0, x, y);
 }
 
 Client *
