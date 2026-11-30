@@ -17,12 +17,17 @@ function run {
 #autorandr horizontal
 #run xrandr --output eDP-1 --mode 1920x1440 --pos 0x0 --rotate normal --output DP-1 --off --output DP-2 --off
 #run xrandr --output eDP-1 --primary --mode 3840x2160 --pos 0x0 --rotate normal --output DP-1 --off --output DP-2 --off
-# GDM starts a fresh Xorg at login, so wait until eDP1's modes are probed
+# GDM starts a fresh Xorg at login, so wait until eDP1's modes are probed,
+# plus any external monitor the kernel already sees, before picking a layout
+want_dp=$(grep -lx connected /sys/class/drm/card*-DP-*/status 2>/dev/null | wc -l)
 for i in $(seq 20); do
-  xrandr | grep -q '^ *1920x1080 ' && break
+  out=$(xrandr)
+  grep -q '^ *1920x1080 ' <<<"$out" &&
+    [ "$(grep -cE '^DP[0-9]+ connected' <<<"$out")" -ge "$want_dp" ] && break
   sleep 0.25
 done
-xrandr --output eDP1 --scale 1.4x1.4 --primary --mode 1920x1080 --pos 0x0 --rotate normal --output DP1 --off --output DP2 --off
+# docked (LG on DP1/DP2) if connected, otherwise mobile (eDP1 only, 1.4 scale)
+autorandr --change --default mobile
 # CUR BRIGHTNESS:  xrandr --verbose | awk '/Brightness/ { print $2; exit }'
 # SET BRIGHTNESS: xrandr --output eDP-1 --brightness NUMBER
 run "nm-applet"
