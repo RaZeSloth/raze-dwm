@@ -112,6 +112,7 @@ struct Client {
 	int oldx, oldy, oldw, oldh;
 	int basew, baseh, incw, inch, maxw, maxh, minw, minh, hintsvalid;
 	int bw, oldbw;
+	int hx, hy, hw, hh; /* screen to go back to once it is connected again (hw == 0: none) */
 	unsigned int tags;
 	int isfixed, isfloating, isurgent, neverfocus, oldstate, isfullscreen, issticky;
 	Client *next;
@@ -182,6 +183,7 @@ static void buttonpress(XEvent *e);
 static void checkotherwm(void);
 static void cleanup(void);
 static void cleanupmon(Monitor *mon);
+static void detachmon(Monitor *mon);
 static void clientmessage(XEvent *e);
 static void configure(Client *c);
 static void configurenotify(XEvent *e);
@@ -248,6 +250,7 @@ static void showhide(Client *c);
 static void spawn(const Arg *arg);
 static Monitor *systraytomon(Monitor *m);
 static void tag(const Arg *arg);
+static Monitor *takestashedmon(int x, int y, int w, int h);
 static void tagmon(const Arg *arg);
 static void tile(Monitor *m);
 static void togglebar(const Arg *arg);
@@ -321,6 +324,7 @@ static Clr **scheme;
 static Display *dpy;
 static Drw *drw;
 static Monitor *mons, *selmon;
+static Monitor *stashedmons; /* disconnected monitors, kept for their tags and layouts */
 static Window root, wmcheckwin;
 static int xfixes = 0;          /* server supports XFixes pointer barriers */
 static PointerBarrier barriers[4];
@@ -557,6 +561,11 @@ cleanup(void)
 	unconfinepointer();
 	while (mons)
 		cleanupmon(mons);
+	for (; stashedmons; stashedmons = m) {
+		m = stashedmons->next;
+		free(stashedmons->pertag);
+		free(stashedmons);
+	}
 	if (showsystray) {
 		XUnmapWindow(dpy, systray->win);
 		XDestroyWindow(dpy, systray->win);
@@ -577,6 +586,14 @@ cleanup(void)
 void
 cleanupmon(Monitor *mon)
 {
+	detachmon(mon);
+	free(mon);
+}
+
+/* unlink a monitor from mons and destroy its bar */
+void
+detachmon(Monitor *mon)
+{
 	Monitor *m;
 
 	if (mon == mons)
@@ -585,9 +602,10 @@ cleanupmon(Monitor *mon)
 		for (m = mons; m && m->next != mon; m = m->next);
 		m->next = mon->next;
 	}
+	mon->next = NULL;
 	XUnmapWindow(dpy, mon->barwin);
 	XDestroyWindow(dpy, mon->barwin);
-	free(mon);
+	mon->barwin = 0;
 }
 
 void
@@ -1809,6 +1827,7 @@ sendmon(Client *c, Monitor *m)
 {
 	if (c->mon == m)
 		return;
+	c->hw = 0; /* moved on purpose: forget the screen it came from */
 	unfocus(c, 1);
 	detach(c);
 	detachstack(c);
@@ -2133,6 +2152,21 @@ tag(const Arg *arg)
 	}
 }
 
+/* take the stashed monitor whose screen had geometry x,y,w,h, if any */
+Monitor *
+takestashedmon(int x, int y, int w, int h)
+{
+	Monitor *m, **mp;
+
+	for (mp = &stashedmons; (m = *mp); mp = &m->next)
+		if (m->mx == x && m->my == y && m->mw == w && m->mh == h) {
+			*mp = m->next;
+			m->next = NULL;
+			return m;
+		}
+	return NULL;
+}
+
 void
 tagmon(const Arg *arg)
 {
@@ -2405,12 +2439,22 @@ updategeom(void)
 #ifdef XINERAMA
 	if (XineramaIsActive(dpy)) {
 		int i, j, n, nn;
-		Client *c;
-		Monitor *m;
+		Client *c, *next;
+		Monitor *m, *nm;
 		XineramaScreenInfo *info = XineramaQueryScreens(dpy, &nn);
 		XineramaScreenInfo *unique = NULL;
 
 		for (n = 0, m = mons; m; m = m->next, n++);
+		/* remember which screen each window is on, so it can be sent back
+		 * there if that screen goes away and later returns */
+		for (m = mons; m; m = m->next)
+			for (c = m->clients; c; c = c->next)
+				if (!c->hw) {
+					c->hx = m->mx;
+					c->hy = m->my;
+					c->hw = m->mw;
+					c->hh = m->mh;
+				}
 		/* only consider unique geometries as separate screens */
 		unique = ecalloc(nn, sizeof(XineramaScreenInfo));
 		for (i = 0, j = 0; i < nn; i++)
@@ -2419,13 +2463,17 @@ updategeom(void)
 		XFree(info);
 		nn = j;
 
-		/* new monitors if nn > n */
+		/* new monitors if nn > n; a screen that was connected before
+		 * gets its old tags and layouts back */
 		for (i = n; i < nn; i++) {
 			for (m = mons; m && m->next; m = m->next);
+			if (!(nm = takestashedmon(unique[i].x_org, unique[i].y_org,
+			                          unique[i].width, unique[i].height)))
+				nm = createmon();
 			if (m)
-				m->next = createmon();
+				m->next = nm;
 			else
-				mons = createmon();
+				mons = nm;
 		}
 		for (i = 0, m = mons; i < nn && m; m = m->next, i++)
 			if (i >= n
@@ -2453,9 +2501,41 @@ updategeom(void)
 			}
 			if (m == selmon)
 				selmon = mons;
-			cleanupmon(m);
+			/* keep it for when its screen comes back */
+			if ((nm = takestashedmon(m->mx, m->my, m->mw, m->mh))) {
+				free(nm->pertag);
+				free(nm);
+			}
+			detachmon(m);
+			m->next = stashedmons;
+			stashedmons = m;
 		}
 		free(unique);
+
+		/* send windows back to the screen they were on before it went
+		 * away; attach() prepends, undoing the reversal from when they
+		 * were moved off, so the tiling order comes back too */
+		for (m = mons; m; m = m->next)
+			for (c = m->clients; c; c = next) {
+				next = c->next;
+				if (!c->hw)
+					continue;
+				for (nm = mons; nm && (nm->mx != c->hx || nm->my != c->hy
+				     || nm->mw != c->hw || nm->mh != c->hh); nm = nm->next);
+				if (!nm)
+					continue;
+				c->hw = 0;
+				if (nm == m)
+					continue;
+				dirty = 1;
+				unfocus(c, 0);
+				detach(c);
+				detachstack(c);
+				c->mon = nm;
+				attach(c);
+				attachstack(c);
+				setclienttagprop(c);
+			}
 	} else
 #endif /* XINERAMA */
 	{ /* default monitor setup */
